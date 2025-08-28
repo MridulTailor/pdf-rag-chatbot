@@ -13,6 +13,7 @@ langchain-huggingface = "*"
 sentence-transformers = "*"
 langchain-qdrant = "*"
 langchain-ollama = "*"
+streamlit = "*"
 
 [dev-packages]
 

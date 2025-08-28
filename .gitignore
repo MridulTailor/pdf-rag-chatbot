@@ -48,6 +48,7 @@ artifacts/
 *.parquet
 plan.md
 issues_faced.md
+experimental_questions.md
 
 # --------------------
 # Environment & Secrets
