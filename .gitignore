@@ -1,0 +1,100 @@
+# --------------------
+# Python
+# --------------------
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.dll
+*.dylib
+*.egg-info/
+*.egg
+*.manifest
+*.spec
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Byte-compiled and profiling
+*.pyo
+*.pdb
+*.prof
+*.log
+
+# --------------------
+# Jupyter
+# --------------------
+.ipynb_checkpoints
+*.ipynb
+
+# --------------------
+# Data & Artifacts
+# --------------------
+data/
+artifacts/
+*.json
+*.csv
+*.tsv
+*.db
+*.sqlite
+*.faiss
+*.h5
+*.parquet
+plan.md
+issues_faced.md
+
+# --------------------
+# Environment & Secrets
+# --------------------
+# dotenv files
+*.env
+.env.*
+!.env.example   # keep a template for others
+
+# --------------------
+# OS files
+# --------------------
+.DS_Store
+Thumbs.db
+
+# --------------------
+# Streamlit
+# --------------------
+.streamlit/
+
+# --------------------
+# Docker
+# --------------------
+# Docker local files
+*.pid
+*.pid.lock
+
+# --------------------
+# VSCode / IDE
+# --------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# --------------------
+# Logs
+# --------------------
+logs/
+*.log
+*.out
+*.err
+
+# --------------------
+# Cache
+# --------------------
+.cache/
+.mypy_cache/
+.pytest_cache/
+coverage/
