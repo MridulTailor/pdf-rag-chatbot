@@ -12,6 +12,7 @@ gradio = "*"
 langchain-huggingface = "*"
 sentence-transformers = "*"
 langchain-qdrant = "*"
+langchain-ollama = "*"
 
 [dev-packages]
 
