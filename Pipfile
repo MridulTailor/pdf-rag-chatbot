@@ -8,10 +8,10 @@ langchain = "*"
 langchain-text-splitters = "*"
 langchain-community = "*"
 pypdf = "*"
-faiss-cpu = "*"
 gradio = "*"
 langchain-huggingface = "*"
 sentence-transformers = "*"
+langchain-qdrant = "*"
 
 [dev-packages]
 

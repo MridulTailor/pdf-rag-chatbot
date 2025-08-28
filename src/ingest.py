@@ -7,8 +7,8 @@ from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from typing_extensions import List, TypedDict
-import faiss
-from langchain_community.vectorstores import FAISS
+from langchain_community.vectorstores import Qdrant
+from qdrant_client import QdrantClient
 
 #INDEXING
 #load and chunk data
@@ -48,15 +48,21 @@ embedding_model = HuggingFaceEmbeddings(
     encode_kwargs=encode_kwargs
 )
 
-chunk_texts = [chunk.page_content for chunk in chunks] #used this instead of only chunks because of .replace() issue
-embeddings = embedding_model.embed_documents(chunk_texts)
-
-print(f"Generated {len(embeddings)} embeddings.")
-print(f"The dimension of each embedding vector is: {len(embeddings[0])}")
+#no need for this snippet as we are using in the Qdrant.from_documents
+# chunk_texts = [chunk.page_content for chunk in chunks] #used this instead of only chunks because of .replace() issue
+# embeddings = embedding_model.embed_documents(chunk_texts)
+# print(f"Generated {len(embeddings)} embeddings.")
+# print(f"The dimension of each embedding vector is: {len(embeddings[0])}")
 
 #store
-db = FAISS.from_embeddings(embeddings, chunks)
-
+client = QdrantClient(":memory:")
+qdrant = Qdrant.from_documents(
+    documents=chunks,
+    embedding=embedding_model,
+    location=":memory:",  # or path to persist
+    collection_name="docs",
+)
 #retrieval
+
 
 #generation
