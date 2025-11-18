@@ -6,7 +6,7 @@ def main():
     embedding_model = create_embeddings()
     qdrant = create_vectorstore(chunks, embedding_model)
     doc_chain = create_llm_chain()
-    retrieval_chain = create_retrieval_chain(qdrant, doc_chain)
+    retrieval_chain = create_retrieval_chain_func(qdrant, doc_chain)
     
     query = "test query here"
     result = retrieval_chain.invoke({"input": query})
