@@ -36,6 +36,7 @@ venv.bak/
 # --------------------
 # Data & Artifacts
 # --------------------
+.archived_code/
 data/
 artifacts/
 *.json
