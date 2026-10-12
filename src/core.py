@@ -4,9 +4,10 @@ import re
 import time
 from operator import itemgetter
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Literal, Sequence, Tuple
 from urllib.parse import quote
 
+from rank_bm25 import BM25Okapi
 from langchain_ollama import ChatOllama
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -30,11 +31,14 @@ from config import (
     PDF_FOLDER, DOCS_FOLDER, VECTORSTORE_PATH, CHUNKS_PATH, COLLECTION_NAME,
     EMBEDDING_MODEL, EMBEDDING_DEVICE, NORMALIZE_EMBEDDINGS,
     LLM_MODEL, LLM_TEMPERATURE, CHUNK_SIZE, CHUNK_OVERLAP,
-    RETRIEVER_K, SYSTEM_PROMPT, LOG_LEVEL, LOG_FORMAT
+    RETRIEVER_K, SYSTEM_PROMPT, LOG_LEVEL, LOG_FORMAT,
+    RETRIEVAL_MODE, HYBRID_RETRIEVER_K, RERANKER_MODEL
 )
 
 logging.basicConfig(level=LOG_LEVEL, format=LOG_FORMAT)
 logger = logging.getLogger(__name__)
+RetrievalMode = Literal["naive", "hybrid", "hybrid_rerank"]
+_reranker_cache = {}
 
 def remove_stale_lock(location: Path) -> None:
     """Remove a stale local Qdrant lock file."""
@@ -419,6 +423,102 @@ def get_markdown_files(folder_path: Path = DOCS_FOLDER) -> List[str]:
     return [path.relative_to(folder_path).as_posix() for path in folder_path.rglob("*.md")]
 
 
+def load_chunk_artifact(path: Path = CHUNKS_PATH) -> List[Document]:
+    """Load the chunk documents used to build the vector index."""
+    if not path.exists():
+        raise VectorStoreError(f"Chunk artifact does not exist: {path}")
+    try:
+        records = json.loads(path.read_text(encoding="utf-8"))
+        return [
+            Document(page_content=record["text"], metadata=record["metadata"])
+            for record in records
+        ]
+    except (OSError, UnicodeError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise VectorStoreError(f"Could not load chunk artifact {path}: {exc}") from exc
+
+
+def _document_key(document: Document) -> str:
+    metadata = document.metadata
+    return "|".join(
+        str(metadata.get(key, document.page_content))
+        for key in ("source", "repo", "file_path", "page", "heading_path")
+    ) + f"|{document.page_content}"
+
+
+def _rrf_merge(
+    ranked_lists: Sequence[Sequence[Document]],
+    limit: int,
+    constant: int = 60,
+) -> List[Document]:
+    scores: Dict[str, float] = {}
+    documents: Dict[str, Document] = {}
+    for ranked_documents in ranked_lists:
+        for rank, document in enumerate(ranked_documents, start=1):
+            key = _document_key(document)
+            scores[key] = scores.get(key, 0.0) + 1 / (constant + rank)
+            documents[key] = document
+    ranked_keys = sorted(scores, key=scores.get, reverse=True)
+    return [documents[key] for key in ranked_keys[:limit]]
+
+
+def _rerank_documents(
+    query: str,
+    documents: Sequence[Document],
+    limit: int,
+) -> List[Document]:
+    from sentence_transformers import CrossEncoder
+
+    reranker = _reranker_cache.get(RERANKER_MODEL)
+    if reranker is None:
+        logger.info("Loading reranker model: %s", RERANKER_MODEL)
+        reranker = CrossEncoder(RERANKER_MODEL)
+        _reranker_cache[RERANKER_MODEL] = reranker
+    scores = reranker.predict(
+        [(query, document.page_content) for document in documents]
+    )
+    ranked = sorted(zip(scores, documents), key=lambda pair: pair[0], reverse=True)
+    return [document for _, document in ranked[:limit]]
+
+
+def create_retriever(
+    qdrant: QdrantVectorStore,
+    chunks: Sequence[Document],
+    mode: RetrievalMode = RETRIEVAL_MODE,
+    retriever_k: int = RETRIEVER_K,
+) -> Runnable:
+    """Create a vector, hybrid, or hybrid-reranked retriever."""
+    if mode not in {"naive", "hybrid", "hybrid_rerank"}:
+        raise ValueError(f"Unsupported retrieval mode: {mode}")
+    vector_retriever = qdrant.as_retriever(
+        search_kwargs={"k": retriever_k if mode == "naive" else HYBRID_RETRIEVER_K}
+    )
+    if mode == "naive":
+        return vector_retriever
+
+    tokenized_chunks = [document.page_content.lower().split() for document in chunks]
+    bm25 = BM25Okapi(tokenized_chunks)
+    bm25_documents = list(chunks)
+
+    def retrieve(query: str) -> List[Document]:
+        vector_documents = vector_retriever.invoke(query)
+        scores = bm25.get_scores(query.lower().split())
+        bm25_documents_ranked = [
+            document
+            for _, document in sorted(
+                zip(scores, bm25_documents), key=lambda pair: pair[0], reverse=True
+            )[:HYBRID_RETRIEVER_K]
+        ]
+        merged = _rrf_merge(
+            [vector_documents, bm25_documents_ranked],
+            limit=HYBRID_RETRIEVER_K,
+        )
+        if mode == "hybrid_rerank":
+            return _rerank_documents(query, merged, retriever_k)
+        return merged[:retriever_k]
+
+    return RunnableLambda(retrieve)
+
+
 def save_uploaded_files(uploaded_files, folder_path: Path = PDF_FOLDER) -> int:
     """
     Save uploaded files to folder.
@@ -477,7 +577,9 @@ def create_llm_chain(
 def create_retrieval_chain_func(
     qdrant: QdrantVectorStore,
     doc_chain: Runnable,
-    retriever_k: int = RETRIEVER_K
+    retriever_k: int = RETRIEVER_K,
+    mode: RetrievalMode = RETRIEVAL_MODE,
+    chunks: Sequence[Document] | None = None,
 ) -> Runnable:
     """
     Create retrieval chain using Qdrant vector store.
@@ -492,7 +594,15 @@ def create_retrieval_chain_func(
     """
     logger.info(f"Creating retrieval chain (k={retriever_k})")
     
-    retriever = qdrant.as_retriever(search_kwargs={"k": retriever_k})
+    if mode == "naive":
+        retriever = create_retriever(qdrant, [], mode, retriever_k)
+    else:
+        retriever = create_retriever(
+            qdrant,
+            chunks if chunks is not None else load_chunk_artifact(),
+            mode,
+            retriever_k,
+        )
     format_context = RunnableLambda(
         lambda documents: "\n\n".join(document.page_content for document in documents)
     )

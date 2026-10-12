@@ -7,9 +7,10 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from core import load_or_create_vectorstore
+from core import create_retriever, load_chunk_artifact, load_or_create_vectorstore
 from eval.questions import QUESTIONS
 
 
@@ -17,9 +18,10 @@ def source_matches(document_source: str, expected_source: str) -> bool:
     return document_source.replace("\\", "/").endswith(expected_source)
 
 
-def evaluate(top_k: int, force_reindex: bool) -> dict:
+def evaluate(top_k: int, force_reindex: bool, mode: str) -> dict:
     vectorstore = load_or_create_vectorstore(force_reindex=force_reindex)
-    retriever = vectorstore.as_retriever(search_kwargs={"k": top_k})
+    chunks = load_chunk_artifact()
+    retriever = create_retriever(vectorstore, chunks, mode, top_k)
     rows = []
     reciprocal_ranks = []
 
@@ -52,7 +54,7 @@ def evaluate(top_k: int, force_reindex: bool) -> dict:
         )
 
     return {
-        "retriever": "naive_vector",
+        "retriever": mode,
         "top_k": top_k,
         "question_count": len(QUESTIONS),
         "hit_rate": sum(row["hit"] for row in rows) / len(rows),
@@ -68,6 +70,11 @@ def evaluate(top_k: int, force_reindex: bool) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument(
+        "--mode",
+        choices=("naive", "hybrid", "hybrid_rerank"),
+        default="naive",
+    )
     parser.add_argument("--force-reindex", action="store_true")
     parser.add_argument(
         "--output",
@@ -78,7 +85,7 @@ def main() -> None:
     if args.top_k < 1:
         parser.error("--top-k must be positive")
 
-    report = evaluate(args.top_k, args.force_reindex)
+    report = evaluate(args.top_k, args.force_reindex, args.mode)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(

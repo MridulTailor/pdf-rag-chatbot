@@ -50,6 +50,10 @@ streamlit run src/app.py
 Upload PDFs in the sidebar, or run the documentation fetcher before starting
 the app. Click **Refresh** after adding documents.
 
+The chat UI uses the bounded documentation agent. Select a repository to avoid
+ambiguity, optionally provide a code topic, and expand the response panels to
+see citations and the agent trace.
+
 ## Evaluation
 
 The evaluation set contains 30 hand-written questions with expected source
@@ -60,19 +64,28 @@ python scripts/fetch_docs.py
 python eval/run_eval.py --force-reindex --top-k 5
 ```
 
-Results are saved to `artifacts/eval/naive.json`.
+Select retrieval with `--mode`:
 
-### Naive vector baseline
+```bash
+python eval/run_eval.py --mode naive --top-k 5 --output artifacts/eval/naive.json
+python eval/run_eval.py --mode hybrid --top-k 5 --output artifacts/eval/hybrid.json
+python eval/run_eval.py --mode hybrid_rerank --top-k 5 \
+  --output artifacts/eval/hybrid_rerank.json
+```
 
-Measured with `BAAI/bge-small-en-v1.5`, local Qdrant, and `top_k=5`.
+The app uses `RETRIEVAL_MODE` from `src/config.py`. Available modes are
+`naive`, `hybrid`, and `hybrid_rerank`.
 
-| Metric | Result |
-|---|---:|
-| Questions | 30 |
-| Hit@5 | 0.767 |
-| MRR | 0.601 |
-| Mean latency | 31.8 ms |
-| P95 latency | 33.95 ms |
+### Retrieval results
+
+Measured on the 30-question set with `top_k=5`. Hybrid uses BM25, vector
+search, and reciprocal-rank fusion.
+
+| Mode | Hit@5 | MRR | Mean latency |
+|---|---:|---:|---:|
+| Naive vector | 0.767 | 0.601 | 28.5 ms |
+| Hybrid BM25 + vector | 0.800 | 0.623 | 47.8 ms |
+| Hybrid + reranker | 0.767 | 0.625 | 4094.1 ms |
 
 ## Architecture
 
@@ -80,15 +93,29 @@ Measured with `BAAI/bge-small-en-v1.5`, local Qdrant, and `top_k=5`.
 2. Clean Markdown and split it by headers, then by character size.
 3. Embed chunks with HuggingFace.
 4. Store vectors in local Qdrant.
-5. Retrieve relevant chunks and generate an answer with Ollama through a
-   modern LangChain LCEL pipeline.
+5. Retrieve relevant chunks using the selected mode and generate an answer with
+   Ollama through a modern LangChain LCEL pipeline.
 6. Display PDF page citations or pinned Markdown GitHub links.
+
+## Agent loop
+
+`src/agent.py` provides bounded documentation operations:
+
+- `search_docs(query, repo_filter)`
+- clarification for ambiguous deployment questions
+- grounded code sample generation
+- explicit not-found responses
+- step trace logging
+
+Use `DocumentationAgent.run()` with the configured retriever and LCEL answer
+chain. Set `max_steps` to enforce the execution limit.
 
 ## Project structure
 
 ```text
 src/
   app.py              Streamlit UI
+  agent.py            Bounded documentation agent
   config.py           Configuration
   core.py             Loading, chunking, indexing, retrieval, generation
   pipeline.py         CLI pipeline

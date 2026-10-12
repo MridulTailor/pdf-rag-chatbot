@@ -2,6 +2,7 @@ import streamlit as st
 from pathlib import Path
 from datetime import datetime
 import json
+import time
 
 from core import (
     load_or_create_vectorstore,
@@ -9,16 +10,20 @@ from core import (
     get_markdown_files,
     save_uploaded_files,
     create_llm_chain,
+    create_retriever,
     create_retrieval_chain_func,
-    query_with_timing,
     format_answer_with_citations,
+    load_chunk_artifact,
 )
+from agent import DocumentationAgent, create_code_chain
 from config import (
     PDF_FOLDER,
     VECTORSTORE_PATH,
     APP_TITLE,
     MAX_CHAT_HISTORY,
     MAX_FILE_SIZE_MB,
+    RETRIEVAL_MODE,
+    RETRIEVER_K,
 )
 
 st.set_page_config(
@@ -64,6 +69,7 @@ def initialize_session_state():
         "indexed_files": [],
         "chat_history": [],
         "retrieval_chain": None,
+        "documentation_agent": None,
         "last_uploaded": [],
         "total_questions": 0,
         "index_loaded": False,
@@ -80,9 +86,22 @@ def create_chains():
     """Create LLM and retrieval chains - centralized function to avoid duplication"""
     if st.session_state.vectorstore and not st.session_state.retrieval_chain:
         doc_chain = create_llm_chain()
+        chunks = load_chunk_artifact()
+        retriever = create_retriever(
+            st.session_state.vectorstore,
+            chunks,
+            mode=RETRIEVAL_MODE,
+            retriever_k=RETRIEVER_K,
+        )
         st.session_state.retrieval_chain = create_retrieval_chain_func(
             st.session_state.vectorstore,
-            doc_chain
+            doc_chain,
+            chunks=chunks,
+        )
+        st.session_state.documentation_agent = DocumentationAgent(
+            retriever=retriever,
+            answer_chain=doc_chain,
+            code_chain=create_code_chain(create_llm_chain()),
         )
         st.session_state.index_loaded = True
 
@@ -211,6 +230,7 @@ with st.sidebar:
             st.session_state.vectorstore = None
             st.session_state.indexed_files = []
             st.session_state.retrieval_chain = None
+            st.session_state.documentation_agent = None
             st.session_state.index_loaded = False
             st.success("Index cleared")
             st.rerun()
@@ -229,6 +249,14 @@ with st.sidebar:
     st.divider()
 
     st.subheader("Chat Management")
+
+    st.subheader("Query settings")
+    repo_options = ["All documentation", "triton", "tensorrt-llm"]
+    selected_repo = st.selectbox("Repository", repo_options)
+    code_topic = st.text_input(
+        "Code topic (optional)",
+        placeholder="Generate a sample for a specific topic",
+    )
     
     col1, col2 = st.columns(2)
     
@@ -273,30 +301,42 @@ if prompt := st.chat_input("Ask a question about your documents...",
     with st.chat_message("assistant"):
         with st.spinner("Thinking..."):
             try:
-                result, timings = query_with_timing(
-                    st.session_state.retrieval_chain,
-                    prompt
+                start_time = time.perf_counter()
+                agent_result = st.session_state.documentation_agent.run(
+                    prompt,
+                    repo_filter=None if selected_repo == "All documentation" else selected_repo,
+                    code_topic=code_topic or None,
                 )
-                
-                final_output = format_answer_with_citations(result)
-                st.markdown(final_output['answer_text'])
+                total_time = time.perf_counter() - start_time
+                final_output = format_answer_with_citations(
+                    {"answer": agent_result.answer, "context": agent_result.documents}
+                )
+                if isinstance(final_output, dict):
+                    answer_text = final_output["answer_text"]
+                    sources = final_output["sources_text"]
+                else:
+                    answer_text = final_output
+                    sources = []
+                st.markdown(answer_text)
                 with st.expander("Sources", expanded=False):
-                    st.write("\n".join(
-            f"{i+1}. {c}" for i, c in enumerate(final_output['sources_text'])))
+                    if sources:
+                        for citation in sources:
+                            st.markdown(citation)
+                    else:
+                        st.caption("No source documents were retrieved.")
+                with st.expander("Agent trace", expanded=False):
+                    for step in agent_result.trace:
+                        st.write(step)
                 with st.expander("Performance Metrics", expanded=False):
-                    col1, col2, col3, col4 = st.columns(4)
+                    col1, col2 = st.columns(2)
                     with col1:
-                        st.metric("Total", f"{timings['total_time']:.2f}s")
+                        st.metric("Total", f"{total_time:.2f}s")
                     with col2:
-                        st.metric("Retrieval", f"{timings['retrieval_time']:.2f}s")
-                    with col3:
-                        st.metric("LLM", f"{timings.get('llm_time', 0):.2f}s")
-                    with col4:
-                        st.metric("Docs", len(result.get('context', [])))
+                        st.metric("Docs", len(agent_result.documents))
             
                 st.session_state.chat_history.append({
                     "role": "assistant",
-                    "content": final_output
+                    "content": answer_text
                 })
                 
                 if len(st.session_state.chat_history) > MAX_CHAT_HISTORY:

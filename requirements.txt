@@ -1,6 +1,7 @@
 langchain
 langchain-text-splitters
 langchain-community
+rank-bm25
 langchain-huggingface
 langchain-qdrant
 langchain-ollama
