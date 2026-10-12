@@ -164,7 +164,6 @@ class RateLimiter:
         import time
         now = time.time()
         
-        # Remove old calls outside the time window
         self.calls = [call_time for call_time in self.calls 
                      if now - call_time < self.time_window]
         
@@ -205,7 +204,6 @@ def validate_pdf(file_path: Path) -> bool:
     if file_path.suffix.lower() != '.pdf':
         return False
     
-    # Check PDF magic bytes (%PDF)
     try:
         with open(file_path, 'rb') as f:
             header = f.read(4)
@@ -225,11 +223,8 @@ def sanitize_filename(filename: str) -> str:
         Sanitized filename
     """
     import re
-    # Remove invalid characters
     sanitized = re.sub(r'[<>:"/\\|?*]', '_', filename)
-    # Remove leading/trailing spaces and dots
     sanitized = sanitized.strip('. ')
-    # Limit length
     if len(sanitized) > 255:
         name, ext = sanitized.rsplit('.', 1) if '.' in sanitized else (sanitized, '')
         sanitized = name[:255-len(ext)-1] + '.' + ext if ext else name[:255]

@@ -6,6 +6,7 @@ import json
 from core import (
     load_or_create_vectorstore,
     get_pdf_files,
+    get_markdown_files,
     save_uploaded_files,
     create_llm_chain,
     create_retrieval_chain_func,
@@ -20,7 +21,6 @@ from config import (
     MAX_FILE_SIZE_MB,
 )
 
-# Page configuration
 st.set_page_config(
     page_title="PDF RAG Chatbot",
     page_icon="robot",
@@ -28,7 +28,6 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Custom CSS for better UI
 st.markdown("""
 <style>
     .stAlert {
@@ -58,7 +57,6 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# Session State Initialization
 def initialize_session_state():
     """Initialize all session state variables in one place"""
     defaults = {
@@ -78,7 +76,6 @@ def initialize_session_state():
 
 initialize_session_state()
 
-# Helper Functions
 def create_chains():
     """Create LLM and retrieval chains - centralized function to avoid duplication"""
     if st.session_state.vectorstore and not st.session_state.retrieval_chain:
@@ -92,7 +89,7 @@ def create_chains():
 def load_index(force_reindex=False):
     """Load or create vector store index"""
     try:
-        with st.spinner(("Re-indexing" if force_reindex else "Loading") + " PDFs..."):
+        with st.spinner(("Re-indexing" if force_reindex else "Loading") + " documents..."):
             st.session_state.vectorstore = load_or_create_vectorstore(
                 folder_path=PDF_FOLDER,
                 vectorstore_path=VECTORSTORE_PATH,
@@ -138,16 +135,14 @@ def get_file_size_str(path: Path) -> str:
         size_bytes /= 1024
     return f"{size_bytes:.1f} TB"
 
-# Auto-load existing index on startup
 if not st.session_state.index_loaded:
     collection_path = VECTORSTORE_PATH / "collection" / "docs"
     if collection_path.exists():
         load_index(force_reindex=False)
 
-# Sidebar - Document Management
 with st.sidebar:
     st.title(APP_TITLE)
-    st.caption("Ask questions about your PDF documents using AI")
+    st.caption("Ask questions about your documents using AI")
     
     st.divider()
     
@@ -163,7 +158,6 @@ with st.sidebar:
         )
         
         if uploaded_files:
-            # Validate file sizes
             oversized = validate_file_size(uploaded_files)
             
             if oversized:
@@ -178,19 +172,23 @@ with st.sidebar:
                     count = save_uploaded_files(uploaded_files, PDF_FOLDER)
                     st.success(f"Uploaded {count} file(s)")
                     
-                    # Auto-reindex
                     if load_index(force_reindex=True):
                         st.success("Documents indexed successfully!")
                         st.rerun()
 
     pdf_files = get_pdf_files(PDF_FOLDER)
+    markdown_files = get_markdown_files()
     
-    with st.expander(f"Documents ({len(pdf_files)})", expanded=True):
-        if pdf_files:
+    with st.expander(
+        f"Documents ({len(pdf_files) + len(markdown_files)})", expanded=True
+    ):
+        if pdf_files or markdown_files:
             for pdf in sorted(pdf_files):
                 pdf_path = PDF_FOLDER / pdf
                 size_str = get_file_size_str(pdf_path)
                 st.text(f"{pdf}\n   {size_str}")
+            for markdown in sorted(markdown_files):
+                st.text(f"{markdown}\n   Markdown documentation")
         else:
             st.info("No documents uploaded yet")
     
@@ -201,8 +199,8 @@ with st.sidebar:
     
     with col1:
         if st.button("Refresh", use_container_width=True, help="Re-index all documents"):
-            if not pdf_files:
-                st.warning("No PDFs to index")
+            if not pdf_files and not markdown_files:
+                st.warning("No documents to index")
             else:
                 if load_index(force_reindex=True):
                     st.success("Index refreshed!")
@@ -217,7 +215,6 @@ with st.sidebar:
             st.success("Index cleared")
             st.rerun()
     
-    # Index status indicator
     if st.session_state.vectorstore:
         st.success(f"{len(st.session_state.indexed_files)} document(s) indexed")
     else:
@@ -225,7 +222,7 @@ with st.sidebar:
     
     st.divider()
     with st.expander("Statistics", expanded=False):
-        st.metric("Total Documents", len(pdf_files))
+        st.metric("Total Documents", len(pdf_files) + len(markdown_files))
         st.metric("Questions Asked", st.session_state.total_questions)
         st.metric("Chat Messages", len(st.session_state.chat_history))
     
@@ -257,10 +254,9 @@ with st.sidebar:
             st.button("Export", disabled=True, use_container_width=True,
                      help="No chat history to export")
 
-# Main Chat Interface
 st.title("Chat with Your Documents")
 if not st.session_state.vectorstore:
-    st.info("Please upload PDFs and refresh the index to start chatting")
+    st.info("Please add documents and refresh the index to start chatting")
     st.stop()
 for message in st.session_state.chat_history:
     with st.chat_message(message["role"]):
@@ -268,14 +264,12 @@ for message in st.session_state.chat_history:
 if prompt := st.chat_input("Ask a question about your documents...", 
                            disabled=not st.session_state.vectorstore):
     
-    # Add user message to history
     st.session_state.chat_history.append({"role": "user", "content": prompt})
     st.session_state.total_questions += 1
     
     with st.chat_message("user"):
         st.markdown(prompt)
     
-    # Generate AI response
     with st.chat_message("assistant"):
         with st.spinner("Thinking..."):
             try:

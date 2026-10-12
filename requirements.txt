@@ -1,0 +1,11 @@
+langchain
+langchain-text-splitters
+langchain-community
+langchain-huggingface
+langchain-qdrant
+langchain-ollama
+qdrant-client
+pypdf
+sentence-transformers
+torchvision
+streamlit

@@ -1,47 +1,64 @@
 import json
 import logging
+import re
 import time
+from operator import itemgetter
 from pathlib import Path
-from typing import List, Tuple, Dict, Optional
-from glob import glob
+from typing import Dict, List, Tuple
+from urllib.parse import quote
 
 from langchain_ollama import ChatOllama
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.documents import Document
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_qdrant import Qdrant
+from langchain_text_splitters import (
+    MarkdownHeaderTextSplitter,
+    RecursiveCharacterTextSplitter,
+)
+from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
-from langchain.chains.retrieval import create_retrieval_chain
+from qdrant_client.http.models import Distance, VectorParams
 from langchain_core.prompts import ChatPromptTemplate
-from langchain.chains.combine_documents import create_stuff_documents_chain
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import (
+    Runnable,
+    RunnableLambda,
+    RunnablePassthrough,
+)
 
 from config import (
-    PDF_FOLDER, VECTORSTORE_PATH, CHUNKS_PATH, COLLECTION_NAME,
+    PDF_FOLDER, DOCS_FOLDER, VECTORSTORE_PATH, CHUNKS_PATH, COLLECTION_NAME,
     EMBEDDING_MODEL, EMBEDDING_DEVICE, NORMALIZE_EMBEDDINGS,
     LLM_MODEL, LLM_TEMPERATURE, CHUNK_SIZE, CHUNK_OVERLAP,
     RETRIEVER_K, SYSTEM_PROMPT, LOG_LEVEL, LOG_FORMAT
 )
 
-# Configure logging
 logging.basicConfig(level=LOG_LEVEL, format=LOG_FORMAT)
 logger = logging.getLogger(__name__)
 
 def remove_stale_lock(location: Path) -> None:
-    """Remove stale .lock file to prevent access errors"""
+    """Remove a stale local Qdrant lock file."""
     if location and str(location) != ":memory:":
         lock_file = location / ".lock"
         if lock_file.exists():
             try:
                 lock_file.unlink()
                 logger.debug(f"Removed stale lock file: {lock_file}")
-            except Exception as e:
-                logger.warning(f"Could not remove lock file: {e}")
+            except OSError as exc:
+                logger.warning("Could not remove lock file: %s", exc)
 class PDFLoadError(Exception):
-    """Raised when PDF loading fails"""
+    """Raised when PDF loading fails."""
     pass
+
+
+class MarkdownLoadError(Exception):
+    """Raised when Markdown loading fails."""
+
+    pass
+
+
 class VectorStoreError(Exception):
-    """Raised when vector store operations fail"""
+    """Raised when vector store operations fail."""
     pass
 
 def load_pdfs(folder_path: Path = PDF_FOLDER) -> List[Document]:
@@ -86,6 +103,90 @@ def load_pdfs(folder_path: Path = PDF_FOLDER) -> List[Document]:
         raise PDFLoadError(f"Failed to load PDFs: {e}")
 
 
+def _clean_markdown(text: str) -> str:
+    """Remove common repository decoration before Markdown is chunked."""
+    text = re.sub(r"<details\b[^>]*>.*?</details>", "", text, flags=re.I | re.S)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    text = re.sub(r"^\s*\[[^\]]+\]\([^)]*\)\s*$", "", text, flags=re.M)
+    text = re.sub(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$", "", text, flags=re.M)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _heading_path(metadata: Dict) -> str:
+    headings = [
+        str(value).strip()
+        for key, value in sorted(metadata.items())
+        if key.lower().startswith("header ") and value
+    ]
+    return " / ".join(headings)
+
+
+def _source_metadata(path: Path, docs_root: Path) -> Dict[str, str]:
+    relative_path = path.relative_to(docs_root)
+    repo = relative_path.parts[0] if len(relative_path.parts) > 1 else "docs"
+    path_parts = relative_path.parts[2:] if len(relative_path.parts) > 2 else ()
+    file_path = Path(*path_parts).as_posix()
+    sources_path = docs_root / "SOURCES.json"
+    commits: Dict[str, str] = {}
+    if sources_path.exists():
+        try:
+            commits = json.loads(sources_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Could not read %s: %s", sources_path, exc)
+    commit = commits.get(repo, "main")
+    encoded_path = quote(file_path, safe="/")
+    return {
+        "source_type": "markdown",
+        "repo": repo,
+        "file_path": file_path,
+        "commit": commit,
+        "github_url": f"https://github.com/{'NVIDIA/' if repo == 'tensorrt-llm' else 'triton-inference-server/'}{('server' if repo == 'triton' else repo)}/blob/{commit}/docs/{encoded_path}",
+        "source": str(path),
+    }
+
+
+def load_markdown_docs(folder_path: Path = DOCS_FOLDER) -> List[Document]:
+    """Load and clean Markdown files from fetched repository documentation."""
+    markdown_paths = sorted(folder_path.rglob("*.md"))
+    if not markdown_paths:
+        raise MarkdownLoadError(
+            f"No Markdown files found in {folder_path}. Run scripts/fetch_docs.py first."
+        )
+
+    docs: List[Document] = []
+    for path in markdown_paths:
+        if path.is_symlink() and not path.exists():
+            logger.warning("Skipping broken Markdown symlink: %s", path)
+            continue
+        try:
+            text = _clean_markdown(path.read_text(encoding="utf-8"))
+            if text:
+                docs.append(Document(page_content=text, metadata=_source_metadata(path, folder_path)))
+        except (OSError, UnicodeError) as exc:
+            logger.error("Failed to load %s: %s", path, exc)
+
+    if not docs:
+        raise MarkdownLoadError("All Markdown files failed to load")
+    logger.info("Successfully loaded %d Markdown files", len(docs))
+    return docs
+
+
+def load_documents(
+    pdf_folder: Path = PDF_FOLDER,
+    docs_folder: Path = DOCS_FOLDER,
+) -> List[Document]:
+    """Load available PDFs and fetched Markdown documentation."""
+    docs: List[Document] = []
+    if list(pdf_folder.glob("*.pdf")):
+        docs.extend(load_pdfs(pdf_folder))
+    if list(docs_folder.rglob("*.md")):
+        docs.extend(load_markdown_docs(docs_folder))
+    if not docs:
+        raise PDFLoadError(f"No PDF or Markdown documents found in {pdf_folder} or {docs_folder}")
+    return docs
+
+
 def chunk_documents(
     docs: List[Document],
     chunk_size: int = CHUNK_SIZE,
@@ -106,11 +207,33 @@ def chunk_documents(
     """
     logger.info(f"Chunking {len(docs)} documents (size={chunk_size}, overlap={chunk_overlap})")
     
-    splitter = RecursiveCharacterTextSplitter(
+    markdown_splitter = MarkdownHeaderTextSplitter(
+        headers_to_split_on=[
+            ("#", "Header 1"),
+            ("##", "Header 2"),
+            ("###", "Header 3"),
+            ("####", "Header 4"),
+        ],
+        strip_headers=False,
+    )
+    section_splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap
     )
-    chunks = splitter.split_documents(docs)
+    chunks: List[Document] = []
+    for doc in docs:
+        if doc.metadata.get("source_type") != "markdown":
+            chunks.extend(section_splitter.split_documents([doc]))
+            continue
+        sections = markdown_splitter.split_text(doc.page_content)
+        for section in sections:
+            metadata = {**doc.metadata, **section.metadata}
+            metadata["heading_path"] = _heading_path(section.metadata)
+            chunks.extend(
+                section_splitter.split_documents(
+                    [Document(page_content=section.page_content, metadata=metadata)]
+                )
+            )
     
     logger.info(f"Created {len(chunks)} chunks")
     
@@ -168,8 +291,9 @@ def create_vectorstore(
     chunks: List[Document],
     embedding_model: HuggingFaceEmbeddings,
     location: Path = VECTORSTORE_PATH,
-    collection_name: str = COLLECTION_NAME
-) -> Qdrant:
+    collection_name: str = COLLECTION_NAME,
+    force_recreate: bool = False,
+) -> QdrantVectorStore:
     """
     Create Qdrant vector store from document chunks.
     
@@ -186,16 +310,31 @@ def create_vectorstore(
         VectorStoreError: If vector store creation fails
     """
     try:
-        logger.info(f"Creating vector store with {len(chunks)} chunks")
+        logger.info("Creating vector store with %d chunks", len(chunks))
         location.mkdir(parents=True, exist_ok=True)
         remove_stale_lock(location)
-        qdrant = Qdrant.from_documents(
-            documents=chunks,
-            embedding=embedding_model,
-            path=str(location),
+        client = QdrantClient(path=str(location))
+        if client.collection_exists(collection_name):
+            if not force_recreate:
+                return QdrantVectorStore(
+                    client=client,
+                    collection_name=collection_name,
+                    embedding=embedding_model,
+                )
+            client.delete_collection(collection_name)
+        client.create_collection(
             collection_name=collection_name,
-            force_recreate=False
+            vectors_config=VectorParams(
+                size=len(embedding_model.embed_query("sample text")),
+                distance=Distance.COSINE,
+            ),
         )
+        qdrant = QdrantVectorStore(
+            client=client,
+            collection_name=collection_name,
+            embedding=embedding_model,
+        )
+        qdrant.add_documents(documents=chunks)
         
         logger.info("Vector store created successfully")
         return qdrant
@@ -209,7 +348,7 @@ def load_or_create_vectorstore(
     vectorstore_path: Path = VECTORSTORE_PATH,
     collection_name: str = COLLECTION_NAME,
     force_reindex: bool = False
-) -> Qdrant:
+) -> QdrantVectorStore:
     """
     Load existing vector store or create new one from PDFs.
     
@@ -228,33 +367,32 @@ def load_or_create_vectorstore(
     logger.info(f"Loading/creating vector store (force_reindex={force_reindex})")
     
     embedding_model = create_embeddings()
-    collection_path = vectorstore_path / "collection" / collection_name
-    
-    # Try to load existing store
-    if collection_path.exists() and not force_reindex:
+    if not force_reindex:
         logger.info(f"Loading existing vector store from {vectorstore_path}")
         try:
             remove_stale_lock(vectorstore_path)
             client = QdrantClient(path=str(vectorstore_path))
-            qdrant = Qdrant(
+            if not client.collection_exists(collection_name):
+                raise VectorStoreError(f"Collection does not exist: {collection_name}")
+            qdrant = QdrantVectorStore(
                 client=client,
                 collection_name=collection_name,
-                embeddings=embedding_model
+                embedding=embedding_model,
             )
             logger.info("Vector store loaded successfully")
             return qdrant
         except Exception as e:
             logger.warning(f"Failed to load existing store: {e}. Creating new one.")
     
-    # Create new vector store
     logger.info("Creating new vector store")
-    docs = load_pdfs(folder_path)
+    docs = load_documents(folder_path, DOCS_FOLDER)
     chunks = chunk_documents(docs)
     qdrant = create_vectorstore(
         chunks=chunks,
         embedding_model=embedding_model,
         location=vectorstore_path,
-        collection_name=collection_name
+        collection_name=collection_name,
+        force_recreate=force_reindex,
     )
     
     return qdrant
@@ -272,6 +410,13 @@ def get_pdf_files(folder_path: Path = PDF_FOLDER) -> List[str]:
     if not folder_path.exists():
         return []
     return [f.name for f in folder_path.glob("*.pdf")]
+
+
+def get_markdown_files(folder_path: Path = DOCS_FOLDER) -> List[str]:
+    """Return Markdown paths relative to the fetched docs directory."""
+    if not folder_path.exists():
+        return []
+    return [path.relative_to(folder_path).as_posix() for path in folder_path.rglob("*.md")]
 
 
 def save_uploaded_files(uploaded_files, folder_path: Path = PDF_FOLDER) -> int:
@@ -304,7 +449,7 @@ def save_uploaded_files(uploaded_files, folder_path: Path = PDF_FOLDER) -> int:
 def create_llm_chain(
     model_name: str = LLM_MODEL,
     temperature: float = LLM_TEMPERATURE
-) -> create_stuff_documents_chain:
+) -> Runnable:
     """
     Create LLM chain for document-based question answering.
     
@@ -319,21 +464,21 @@ def create_llm_chain(
     
     prompt = ChatPromptTemplate.from_messages([
         ("system", "You are an assistant who answers questions using only the provided context. "
-                   "If you're unsure, say you don't know. Cite page and document."),
+                   "If you're unsure, say you don't know. Cite the source file and section."),
         ("human", "{input}\n\nContext:\n{context}")
     ])
     
     llm = ChatOllama(model=model_name, temperature=temperature)
-    doc_chain = create_stuff_documents_chain(llm=llm, prompt=prompt)
+    doc_chain = prompt | llm | StrOutputParser()
     
     logger.info("LLM chain created successfully")
     return doc_chain
 
 def create_retrieval_chain_func(
-    qdrant: Qdrant,
-    doc_chain: create_stuff_documents_chain,
+    qdrant: QdrantVectorStore,
+    doc_chain: Runnable,
     retriever_k: int = RETRIEVER_K
-) -> create_retrieval_chain:
+) -> Runnable:
     """
     Create retrieval chain using Qdrant vector store.
     
@@ -348,16 +493,26 @@ def create_retrieval_chain_func(
     logger.info(f"Creating retrieval chain (k={retriever_k})")
     
     retriever = qdrant.as_retriever(search_kwargs={"k": retriever_k})
-    retrieval_chain = create_retrieval_chain(
-        retriever=retriever,
-        combine_docs_chain=doc_chain
+    format_context = RunnableLambda(
+        lambda documents: "\n\n".join(document.page_content for document in documents)
+    )
+    retrieval_chain = (
+        RunnablePassthrough.assign(
+            context=itemgetter("input") | retriever
+        ).assign(
+            answer={
+                "input": itemgetter("input"),
+                "context": itemgetter("context") | format_context,
+            }
+            | doc_chain
+        )
     )
     
     logger.info("Retrieval chain created successfully")
     return retrieval_chain
 
 def query_with_timing(
-    retrieval_chain: create_retrieval_chain,
+    retrieval_chain: Runnable,
     query: str
 ) -> Tuple[Dict, Dict]:
     """
@@ -368,9 +523,6 @@ def query_with_timing(
     timings = {}
     start_total = time.time()
     
-    # Time embedding
-    start_embed = time.time()
-    # Embedding happens inside retrieval_chain.invoke()
     try:
         start_retrieval = time.time()
         result = retrieval_chain.invoke({"input": query})
@@ -379,7 +531,6 @@ def query_with_timing(
         timings['retrieval_time'] = end_retrieval - start_retrieval
         timings['total_time'] = end_retrieval - start_total
         
-        # Estimate LLM time (rough)
         timings['llm_time'] = timings['total_time'] - timings['retrieval_time']
         
         logger.info(
@@ -395,7 +546,7 @@ def query_with_timing(
         logger.error(f"Query failed: {e}")
         raise
 
-def format_answer_with_citations(result: Dict) -> str:
+def format_answer_with_citations(result: Dict) -> Dict[str, object]:
     """
     Format answer with proper citations from source documents.
     
@@ -411,28 +562,26 @@ def format_answer_with_citations(result: Dict) -> str:
     if not context_docs:
         return answer_text
     
-    # Extract unique citations
     citations = []
     seen = set()
     
     for doc in context_docs:
         metadata = doc.metadata
         source = Path(metadata.get('source', 'Unknown')).name
-        page = metadata.get('page', '?')
-        citation_key = f"{source}_{page}"
+        page = metadata.get('page')
+        heading = metadata.get("heading_path")
+        url = metadata.get("github_url")
+        citation_key = f"{url or source}_{page}_{heading}"
         
         if citation_key not in seen:
-            citations.append(f"{source}, page {page}")
+            if url:
+                label = f"{source} — {heading or 'Documentation'}"
+                citations.append(f"[{label}]({url})")
+            else:
+                citations.append(f"{source}, page {page if page is not None else '?'}")
             seen.add(citation_key)
     
     return {
         "answer_text": answer_text,
         "sources_text": citations
     }
-    # if citations:
-    #     sources_text = "\n\n**Sources:**\n" + "\n".join(
-    #         f"{i+1}. {c}" for i, c in enumerate(citations)
-    #     )
-    #     return answer_text + sources_text
-    
-    # return answer_text

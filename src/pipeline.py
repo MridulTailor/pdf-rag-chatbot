@@ -1,7 +1,20 @@
-from core import *
+from pathlib import Path
+
+from core import (
+    chunk_documents,
+    create_embeddings,
+    create_llm_chain,
+    create_retrieval_chain_func,
+    create_vectorstore,
+    format_answer_with_citations,
+    load_documents,
+)
 
 def main():
-    docs = load_pdfs("../data/pdf")
+    docs = load_documents(
+        pdf_folder=Path("../data/pdf"),
+        docs_folder=Path("../data/docs"),
+    )
     chunks = chunk_documents(docs)
     embedding_model = create_embeddings()
     qdrant = create_vectorstore(chunks, embedding_model)
