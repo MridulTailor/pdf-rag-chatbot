@@ -546,9 +546,19 @@ def save_uploaded_files(uploaded_files, folder_path: Path = PDF_FOLDER) -> int:
     logger.info(f"Saved {saved_count}/{len(uploaded_files)} files")
     return saved_count
 
+def create_chat_model(
+    model_name: str = LLM_MODEL,
+    temperature: float = LLM_TEMPERATURE,
+) -> ChatOllama:
+    """Create the shared chat model used by answer-generation chains."""
+    logger.info(f"Creating chat model (model={model_name}, temp={temperature})")
+    return ChatOllama(model=model_name, temperature=temperature)
+
+
 def create_llm_chain(
     model_name: str = LLM_MODEL,
-    temperature: float = LLM_TEMPERATURE
+    temperature: float = LLM_TEMPERATURE,
+    llm: Runnable | None = None,
 ) -> Runnable:
     """
     Create LLM chain for document-based question answering.
@@ -568,8 +578,8 @@ def create_llm_chain(
         ("human", "{input}\n\nContext:\n{context}")
     ])
     
-    llm = ChatOllama(model=model_name, temperature=temperature)
-    doc_chain = prompt | llm | StrOutputParser()
+    chat_model = llm or ChatOllama(model=model_name, temperature=temperature)
+    doc_chain = prompt | chat_model | StrOutputParser()
     
     logger.info("LLM chain created successfully")
     return doc_chain

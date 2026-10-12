@@ -76,6 +76,12 @@ python eval/run_eval.py --mode hybrid_rerank --top-k 5 \
 The app uses `RETRIEVAL_MODE` from `src/config.py`. Available modes are
 `naive`, `hybrid`, and `hybrid_rerank`.
 
+Run the regression tests with:
+
+```bash
+python -m pytest tests -q
+```
+
 ### Retrieval results
 
 Measured on the 30-question set with `top_k=5`. Hybrid uses BM25, vector

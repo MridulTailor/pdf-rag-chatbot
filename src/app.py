@@ -10,6 +10,7 @@ from core import (
     get_markdown_files,
     save_uploaded_files,
     create_llm_chain,
+    create_chat_model,
     create_retriever,
     create_retrieval_chain_func,
     format_answer_with_citations,
@@ -85,7 +86,8 @@ initialize_session_state()
 def create_chains():
     """Create LLM and retrieval chains - centralized function to avoid duplication"""
     if st.session_state.vectorstore and not st.session_state.retrieval_chain:
-        doc_chain = create_llm_chain()
+        llm = create_chat_model()
+        doc_chain = create_llm_chain(llm=llm)
         chunks = load_chunk_artifact()
         retriever = create_retriever(
             st.session_state.vectorstore,
@@ -101,7 +103,7 @@ def create_chains():
         st.session_state.documentation_agent = DocumentationAgent(
             retriever=retriever,
             answer_chain=doc_chain,
-            code_chain=create_code_chain(create_llm_chain()),
+            code_chain=create_code_chain(llm),
         )
         st.session_state.index_loaded = True
 

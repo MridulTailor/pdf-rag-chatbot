@@ -41,19 +41,12 @@ plan.md
 issues_faced.md
 experimental_questions.md
 
-# --------------------
-# Environment & Secrets
-# --------------------
-# dotenv files
 *.env
-.env.*
 !.env.example   # keep a template for others
 
 .DS_Store
 Thumbs.db
 .streamlit/
-
-# Docker local files
 *.pid
 *.pid.lock
 
