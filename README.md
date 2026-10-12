@@ -54,24 +54,61 @@ The chat UI uses the bounded documentation agent. Select a repository to avoid
 ambiguity, optionally provide a code topic, and expand the response panels to
 see citations and the agent trace.
 
+## API
+
+Start the API with:
+
+```bash
+uvicorn src.api:app --reload
+```
+
+Endpoints:
+
+- `GET /health`
+- `POST /ask`
+- `POST /ingest`
+
+Example:
+
+```bash
+curl -X POST http://localhost:8000/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"What is Triton?"}'
+```
+
 ## Evaluation
 
 The evaluation set contains 30 hand-written questions with expected source
-files. It measures retrieval without an LLM judge.
+files. It measures retrieval and, optionally, answer quality.
 
 ```bash
 python scripts/fetch_docs.py
-python eval/run_eval.py --force-reindex --top-k 5
+python -m eval.run_eval --force-reindex --top-k 5
 ```
 
 Select retrieval with `--mode`:
 
 ```bash
-python eval/run_eval.py --mode naive --top-k 5 --output artifacts/eval/naive.json
-python eval/run_eval.py --mode hybrid --top-k 5 --output artifacts/eval/hybrid.json
-python eval/run_eval.py --mode hybrid_rerank --top-k 5 \
+python -m eval.run_eval --mode naive --top-k 5 --output artifacts/eval/naive.json
+python -m eval.run_eval --mode hybrid --top-k 5 --output artifacts/eval/hybrid.json
+python -m eval.run_eval --mode hybrid_rerank --top-k 5 \
   --output artifacts/eval/hybrid_rerank.json
 ```
+
+Add `GOOGLE_API_KEY` from Google AI Studio to `.env` and run the optional
+answer-quality evaluation:
+
+```bash
+python -m eval.run_eval --mode hybrid --top-k 5 --judge \
+  --output artifacts/eval/hybrid_judge.json
+```
+
+Ollama generates each answer using the same local chain as the application.
+Gemini then scores that answer against the question and retrieved context for
+faithfulness, relevance, and completeness from 1 to 5. The JSON report
+contains per-question scores, rationales, answers, and aggregate means.
+The evaluator uses one Gemini request per question and spaces requests for
+Google's free-tier quota. A 30-question run can still take several minutes.
 
 The app uses `RETRIEVAL_MODE` from `src/config.py`. Available modes are
 `naive`, `hybrid`, and `hybrid_rerank`.
@@ -92,6 +129,15 @@ search, and reciprocal-rank fusion.
 | Naive vector | 0.767 | 0.601 | 28.5 ms |
 | Hybrid BM25 + vector | 0.800 | 0.623 | 47.8 ms |
 | Hybrid + reranker | 0.767 | 0.625 | 4094.1 ms |
+
+### Answer-quality results
+
+Measured with hybrid retrieval, `top_k=5`, local Ollama answer generation, and
+Gemini evaluation:
+
+| Overall | Faithfulness | Relevance | Completeness |
+|---:|---:|---:|---:|
+| 4.48/5 | 4.50/5 | 4.57/5 | 4.37/5 |
 
 ## Architecture
 

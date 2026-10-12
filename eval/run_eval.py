@@ -1,4 +1,4 @@
-"""Run retrieval-only evaluation and report hit rate, MRR, and latency."""
+"""Run retrieval evaluation and optionally score answer quality with Gemini."""
 
 import argparse
 import json
@@ -12,13 +12,19 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from core import create_retriever, load_chunk_artifact, load_or_create_vectorstore
 from eval.questions import QUESTIONS
+from eval.judge import AnswerQualityJudge
 
 
 def source_matches(document_source: str, expected_source: str) -> bool:
     return document_source.replace("\\", "/").endswith(expected_source)
 
 
-def evaluate(top_k: int, force_reindex: bool, mode: str) -> dict:
+def evaluate(
+    top_k: int,
+    force_reindex: bool,
+    mode: str,
+    judge: AnswerQualityJudge | None = None,
+) -> dict:
     vectorstore = load_or_create_vectorstore(force_reindex=force_reindex)
     chunks = load_chunk_artifact()
     retriever = create_retriever(vectorstore, chunks, mode, top_k)
@@ -43,17 +49,26 @@ def evaluate(top_k: int, force_reindex: bool, mode: str) -> dict:
         )
         if matched_rank is not None:
             reciprocal_ranks.append(1 / matched_rank)
-        rows.append(
-            {
-                "question": item.question,
-                "expected_source": item.expected_source,
-                "matched_rank": matched_rank,
-                "hit": matched_rank is not None,
-                "latency_ms": round(latency_ms, 2),
+        row = {
+            "question": item.question,
+            "expected_source": item.expected_source,
+            "matched_rank": matched_rank,
+            "hit": matched_rank is not None,
+            "latency_ms": round(latency_ms, 2),
+        }
+        if judge:
+            answer, score = judge.evaluate(item.question, documents)
+            row["answer"] = answer
+            row["quality"] = {
+                "faithfulness": score.faithfulness,
+                "relevance": score.relevance,
+                "completeness": score.completeness,
+                "overall": round(score.overall, 2),
+                "rationale": score.rationale,
             }
-        )
+        rows.append(row)
 
-    return {
+    report = {
         "retriever": mode,
         "top_k": top_k,
         "question_count": len(QUESTIONS),
@@ -65,6 +80,16 @@ def evaluate(top_k: int, force_reindex: bool, mode: str) -> dict:
         ],
         "results": rows,
     }
+    if judge:
+        quality = [row["quality"] for row in rows]
+        report["quality"] = {
+            "scale": "1-5",
+            "mean_faithfulness": sum(item["faithfulness"] for item in quality) / len(quality),
+            "mean_relevance": sum(item["relevance"] for item in quality) / len(quality),
+            "mean_completeness": sum(item["completeness"] for item in quality) / len(quality),
+            "mean_overall": sum(item["overall"] for item in quality) / len(quality),
+        }
+    return report
 
 
 def main() -> None:
@@ -77,6 +102,16 @@ def main() -> None:
     )
     parser.add_argument("--force-reindex", action="store_true")
     parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="Generate answers and score quality with Gemini using GOOGLE_API_KEY.",
+    )
+    parser.add_argument(
+        "--judge-model",
+        default="models/gemini-3.5-flash-lite",
+        help="Gemini model used for answer generation and judging.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=ROOT / "artifacts" / "eval" / "naive.json",
@@ -85,7 +120,8 @@ def main() -> None:
     if args.top_k < 1:
         parser.error("--top-k must be positive")
 
-    report = evaluate(args.top_k, args.force_reindex, args.mode)
+    judge = AnswerQualityJudge(args.judge_model) if args.judge else None
+    report = evaluate(args.top_k, args.force_reindex, args.mode, judge=judge)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(
@@ -94,6 +130,13 @@ def main() -> None:
         f"mean latency: {report['mean_latency_ms']:.1f} ms | "
         f"questions: {report['question_count']}"
     )
+    if "quality" in report:
+        print(
+            f"LLM judge overall: {report['quality']['mean_overall']:.2f}/5 | "
+            f"faithfulness: {report['quality']['mean_faithfulness']:.2f} | "
+            f"relevance: {report['quality']['mean_relevance']:.2f} | "
+            f"completeness: {report['quality']['mean_completeness']:.2f}"
+        )
 
 
 if __name__ == "__main__":
