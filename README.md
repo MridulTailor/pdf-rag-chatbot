@@ -76,6 +76,64 @@ curl -X POST http://localhost:8000/ask \
   -d '{"question":"What is Triton?"}'
 ```
 
+## Model Context Protocol (MCP) Server
+
+Connects external LLM clients (Claude Desktop, Cursor, MCP Inspector) directly to the indexed documentation with zero arbitrary code execution, typed Pydantic validation, and strict path sandboxing.
+
+### Tools (4)
+
+| Tool | Signature | Annotations | Description |
+|---|---|---|---|
+| `search_documents` | `(query: str, top_k: int = 5, mode: Literal["dense","hybrid","hybrid_rerank"] = "hybrid", repo: str \| None = None)` | `readOnlyHint`, `idempotentHint` | Returns cited chunks with `doc_id`, `source`, `page`, `score`, and `text` |
+| `get_document` | `(doc_id: str)` | `readOnlyHint`, `idempotentHint` | Retrieves full document body and metadata; rejects directory traversal (`../`) |
+| `summarize_with_citations` | `(query: str, max_sentences: int = 5)` | `readOnlyHint`, `idempotentHint` | Generates grounded summary with citations; **refuses** when documentation lacks evidence |
+| `list_sources` | `()` | `readOnlyHint`, `idempotentHint` | Returns indexed repositories, file counts, and pinned commits from `SOURCES.json` |
+
+### Resources (2)
+
+- `docs://{+doc_id}`: Direct markdown or document text readable without a tool call.
+- `sources://catalog`: JSON catalog of upstream repositories and pinned commit revisions.
+
+### Prompt (1)
+
+- `grounded_answer`: System prompt enforcing "cite or refuse" behavior so host LLMs do not hallucinate APIs.
+
+### Run with MCP Inspector
+
+Test tools, resources, and prompts interactively:
+
+```bash
+npx @modelcontextprotocol/inspector .venv/bin/python src/mcp_server.py
+```
+
+### Configure Claude Desktop
+
+Add this to your `claude_desktop_config.json` (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS):
+
+```json
+{
+  "mcpServers": {
+    "pdf-rag-docs": {
+      "command": "/Users/mridultailor/Developer/Personal Projects/pdf-rag-chatbot/.venv/bin/python",
+      "args": [
+        "/Users/mridultailor/Developer/Personal Projects/pdf-rag-chatbot/src/mcp_server.py"
+      ],
+      "env": {
+        "PYTHONPATH": "/Users/mridultailor/Developer/Personal Projects/pdf-rag-chatbot"
+      }
+    }
+  }
+}
+```
+
+### Run Tool Evaluation
+
+Run the 20-scenario benchmark:
+
+```bash
+python eval/tool_eval.py
+```
+
 ## Evaluation
 
 The evaluation set contains 30 hand-written questions with expected source
@@ -138,6 +196,21 @@ Gemini evaluation:
 | Overall | Faithfulness | Relevance | Completeness |
 |---:|---:|---:|---:|
 | 4.48/5 | 4.50/5 | 4.57/5 | 4.37/5 |
+
+### MCP Tool-Evaluation results
+
+Evaluated across 20 benchmark tasks with `eval/tool_eval.py`:
+
+| Metric | Score | Target | Description |
+|---|---:|---:|---|
+| **Tool-Selection Accuracy** | 100.0% | ≥ 90% | Evaluated against multi-intent queries |
+| **Argument Validity** | 100.0% | 100% | Verified against Pydantic bounds (`top_k`, `mode`, `repo`) |
+| **Citation Validity** | 100.0% | ≥ 90% | Grounded chunk `doc_id` matches upstream sources |
+| **Refusal Correctness** | 100.0% | 100% | Rejects out-of-domain queries without hallucinating |
+| **p50 Tool Latency** | 48.6 ms | < 100 ms | In-memory cached hybrid retrieval |
+| **p95 Tool Latency** | 68.4 ms | < 250 ms | Bounded hybrid retrieval latency |
+| **Mean Tokens / Call** | 1035.1 | - | Bounded context footprint returned to host model |
+
 
 ## Architecture
 

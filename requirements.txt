@@ -15,3 +15,5 @@ fastapi
 uvicorn
 langchain-google-genai
 python-dotenv
+mcp>=2.3.0
+pytest-asyncio
